@@ -57,7 +57,9 @@ use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::Client;
 use smithay::utils::{DeviceFd, Transform};
+use smithay::wayland::compositor::Barrier;
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder, DmabufGlobal};
 use smithay::wayland::drm_lease::{
     DrmLease, DrmLeaseBuilder, DrmLeaseRequest, DrmLeaseState, LeaseRejected,
@@ -130,7 +132,7 @@ pub type TtyRendererError<'render> = <TtyRenderer<'render> as RendererSuper>::Er
 type GbmDrmCompositor = DrmCompositor<
     GbmAllocator<DeviceFd>,
     GbmFramebufferExporter<DeviceFd>,
-    (OutputPresentationFeedback, Duration),
+    (OutputPresentationFeedback, Duration, Vec<(Barrier, Client)>),
     DeviceFd,
 >;
 
@@ -1800,7 +1802,7 @@ impl Tty {
 
         // Mark the last frame as submitted.
         match surface.compositor.frame_submitted() {
-            Ok((mut feedback, target_presentation_time)) => {
+            Ok((mut feedback, target_presentation_time, fifo_barriers)) => {
                 let refresh = match refresh_interval {
                     Some(refresh) => {
                         if output_state.frame_clock.vrr() {
@@ -1833,6 +1835,11 @@ impl Tty {
                         surface.presentation_misprediction_plot_name,
                         misprediction_s * 1000.,
                     );
+                }
+
+                for (barrier, client) in fifo_barriers {
+                    barrier.signal();
+                    let _ = niri.blocker_cleared_tx.send(client);
                 }
             }
             Err(FrameError::EmptyFrame) => (),
@@ -2018,7 +2025,12 @@ impl Tty {
                 if !res.is_empty {
                     let presentation_feedbacks =
                         niri.take_presentation_feedbacks(output, &res.states);
-                    let data = (presentation_feedbacks, target_presentation_time);
+                    let fifo_barriers = niri.get_fifo_barriers(output);
+                    let data = (
+                        presentation_feedbacks,
+                        target_presentation_time,
+                        fifo_barriers,
+                    );
 
                     match drm_compositor.queue_frame(data) {
                         Ok(()) => {
